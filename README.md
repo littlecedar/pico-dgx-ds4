@@ -160,6 +160,20 @@ engine puts its rows in place of the image tokens during prefill only. Text requ
 
 Design, protocol and the full numbers: [docs/vision.md](ds41f-4xgx10-switchless/docs/vision.md).
 
+## ✧ topology
+
+The tree keeps upstream's `ds41f-4xgx10-switchless` name. Our deployments are one switched
+200 GbE RoCE fabric, not a switchless cable ring: both ring directions ride the same two f0
+devices (`NEXT_DEV* == PREV_DEV*`, `NEXT_IP* == PREV_IP*`), and `DSGB10_RING_DIRECT=2` has every
+rank write to all three peers itself, so no collective is relayed. The serving launcher (the
+`picom-launcher` mod in sparkrun's recipe registry) derives each rank's RoCE GID, fabric address
+and rail tail at serve time and renders the engine's fleet file from them.
+
+Switchless ring compatibility is not maintained here. What only a direct point-to-point cable
+satisfies — upstream's per-port f0/f1 cabling table in `fleet/homelab.conf`, its `kSlowLink`
+relay split, and the ring relay path itself — is an upstream reference configuration, kept in
+the tree but not exercised by this deployment.
+
 ## ✧ run it
 
 This is the exact build behind the numbers above (the engine source in this repo is the source of the binary we serve).
