@@ -103,10 +103,18 @@ struct StepIn {
   int32_t copy_on, copy_cap;
   CopyWin copy[kCopyWin];
   int32_t copy_tok[kCopyTok];
+  // GLP steering (model/glp.h, docs/glp.md): row r is steered (1) or not (0). The layer's direction is the
+  // host's, so a mixed batch is legal: the kernel returns at once for an unsteered row.
+  int32_t steer[kMaxRows];
 };
 static_assert(sizeof(StepIn) % 4 == 0, "StepIn is copied word by word");
 // slot = *counter % kInSlots of ring -> dev, feedback tokens resolved from fb, ++*counter.
 void step_in(const StepIn* ring, uint32_t* counter, const int32_t* fb, StepIn* dev, cudaStream_t s);
+
+// GLP steering (model/glp.h): every one of row r's four hc copies loses alpha * (h . d) d, d unit-norm and
+// the same for all four (the reference's, so the mean is projected too). steer == nullptr: every row of the
+// launch is steered (a prefill chunk, one request). fp32 dot and product, one bf16 rounding; in place.
+void steer_rows(bf16* x, const bf16* dir, float alpha, int R, const int32_t* steer, cudaStream_t s);
 
 // ---- sampling (sample.cu) ----
 constexpr int kTopLogprobs = 20;  // top logprobs per row, at most

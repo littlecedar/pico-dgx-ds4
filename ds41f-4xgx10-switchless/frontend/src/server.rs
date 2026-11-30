@@ -5,7 +5,7 @@
 //! matched to a session for prefix reuse, sent to rank 0, and the streamed ids are decoded, checked
 //! for stop strings and loops, and parsed into reasoning, content and tool calls.
 
-use crate::encoding::{api_tool_name, encode_messages, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode};
+use crate::encoding::{api_tool_name, encode_messages, Delta, EncodeOptions, Encoding, ParsedMessage, StreamParser, ThinkingMode};
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
@@ -30,6 +30,9 @@ use tokio::sync::mpsc;
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub model_name: String,
+    /// The GLP-steered served name (--steer-model-name): requests naming it are projected with the
+    /// engine's vector, and its sessions never share KV with the stock name's. None: one name only.
+    pub steer_model_name: Option<String>,
     pub api_key: Option<String>,
     /// Default and cap for max_tokens (the kit's DSV41_MAX_NEW_TOKENS).
     pub max_tokens_cap: u32,
@@ -64,6 +67,12 @@ pub struct ServerConfig {
     /// vision: the most rows the image requests being answered may take together
     /// (--max-image-rows-in-flight); a request that does not fit is answered 429 with Retry-After
     pub max_image_rows_in_flight: usize,
+    /// A stream's tool calls in pieces, as OpenAI streams them: a chunk with the call's id and name
+    /// when its name has parsed, then its arguments as they arrive. Off: each call in one chunk, once
+    /// it is complete (a call that fails to parse is then never seen as one; StreamParser).
+    pub stream_tool_args: bool,
+    /// The `stats:` line's period in seconds (WEIGHTLESS_STATS_INTERVAL, --stats-interval-s); 0: none.
+    pub stats_interval: Duration,
 }
 
 /// The default body limit: 64 MiB, which holds a 1M-token prompt several times over. Image and video
@@ -80,6 +89,59 @@ pub struct App {
     sessions: Mutex<SessionTable>,
     think_end_id: Option<u32>,
     counter: AtomicU64,
+    stats: Mutex<Stats>,
+}
+
+/// The `stats:` line's counters, one interval at a time. Everything here is best-effort telemetry:
+/// a lock poisoned by a panic elsewhere must never take a request down, so every use is fail-open.
+struct Stats {
+    every: Duration,
+    since: Instant,
+    reqs: [u64; 2], // [stock, steered]
+    queue: u64,     // sum of the gate's waiting counts sampled per request, and how many
+    samples: u64,
+}
+
+impl Stats {
+    fn note(&mut self, steer: bool, waiting: u32) {
+        if self.every.is_zero() {
+            return;
+        }
+        self.reqs[usize::from(steer)] += 1;
+        self.queue += u64::from(waiting);
+        self.samples += 1;
+    }
+
+    fn maybe_emit(&mut self) {
+        if self.every.is_zero() || self.since.elapsed() < self.every {
+            return;
+        }
+        let window = self.since.elapsed().as_secs_f64();
+        let queue = if self.samples == 0 { 0.0 } else { self.queue as f64 / self.samples as f64 };
+        eprintln!("stats: t={window:.0} front queue={queue:.1} reqs_stock={} reqs_steered={}", self.reqs[0], self.reqs[1]);
+        self.since = Instant::now();
+        self.reqs = [0, 0];
+        self.queue = 0;
+        self.samples = 0;
+    }
+}
+
+/// The `stats:` line's clock. `Stats::maybe_emit` runs on the request path (chat_completions), so an
+/// idle front-end prints nothing: a serve idle since boot wrote no line in 6 h (2026-11-24). This
+/// task wakes at the interval and emits the same line; `WEIGHTLESS_STATS_INTERVAL=0` ends it on its
+/// first pass. Best-effort like the rest of the line: a poisoned lock is skipped, never fatal.
+pub async fn stats_clock(app: Arc<App>) {
+    loop {
+        let wait = match app.stats.lock() {
+            Ok(s) if s.every.is_zero() => return,
+            Ok(s) => s.every.saturating_sub(s.since.elapsed()).max(Duration::from_millis(100)),
+            Err(_) => Duration::from_secs(1),
+        };
+        tokio::time::sleep(wait).await;
+        if let Ok(mut s) = app.stats.lock() {
+            s.maybe_emit();
+        }
+    }
 }
 
 impl App {
@@ -87,7 +149,8 @@ impl App {
         let think_end_id = tok.token_id("</think>");
         let gate = Gate::new(cfg.hold);
         let image_rows = crate::vision::RowsInFlight::new(cfg.max_image_rows_in_flight);
-        Arc::new(App { cfg, tok, engine, gate, image_rows, sessions: Mutex::new(SessionTable::new(256, 16 << 20)), think_end_id, counter: AtomicU64::new(0) })
+        let stats = Mutex::new(Stats { every: cfg.stats_interval, since: Instant::now(), reqs: [0; 2], queue: 0, samples: 0 });
+        Arc::new(App { cfg, tok, engine, gate, image_rows, sessions: Mutex::new(SessionTable::new(256, 16 << 20)), think_end_id, counter: AtomicU64::new(0), stats })
     }
 
     /// The session table an earlier run saved (session.rs `load`), for the next turns of its
@@ -251,9 +314,13 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         return r;
     }
     let max_len = app.engine.info().map(|i| i.max_context);
-    let body = json!({"object": "list", "data": [{
-        "id": app.cfg.model_name, "object": "model", "created": 0, "owned_by": "dsgb10",
-        "root": app.cfg.model_name, "max_model_len": max_len}]});
+    let mut data = vec![json!({"id": app.cfg.model_name, "object": "model", "created": 0,
+                               "owned_by": "dsgb10", "root": app.cfg.model_name, "max_model_len": max_len})];
+    if let Some(steered) = &app.cfg.steer_model_name {
+        data.push(json!({"id": steered, "object": "model", "created": 0, "owned_by": "dsgb10",
+                         "root": app.cfg.model_name, "max_model_len": max_len}));
+    }
+    let body = json!({"object": "list", "data": data});
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
 
@@ -262,6 +329,8 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 /// What the request asks for, with the prompt rendered.
 pub struct Prepared {
     pub prompt: String,
+    /// 1: the request named the steered served name (SubmitHeader::steer); 0: the stock path
+    pub steer: u32,
     pub mode: ThinkingMode,
     pub tools: bool,
     pub stream: bool,
@@ -488,6 +557,18 @@ fn convert_messages(msgs: &[Value], vision: bool) -> Result<Vec<Value>, String> 
 
 pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let r = req.as_object().ok_or("the request body must be a JSON object")?;
+    // The served name selects the residual stream. One name means the field is ignored, as it always
+    // was; two names means it is read, and anything that is neither is refused rather than answered
+    // stock under a name the caller did not ask for.
+    let steer = match &cfg.steer_model_name {
+        None => 0,
+        Some(steered) => match r.get("model").and_then(Value::as_str) {
+            Some(m) if m == cfg.model_name => 0,
+            Some(m) if m == steered => 1,
+            Some(m) => return Err(format!("unknown model {m:?}: this server serves {:?} and {steered:?}", cfg.model_name)),
+            None => 0,
+        },
+    };
     let msgs = r.get("messages").and_then(Value::as_array).ok_or("messages must be a list")?;
     if msgs.is_empty() {
         return Err("messages must not be empty".into());
@@ -592,6 +673,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let include_usage = truthy(r.get("stream_options").and_then(|s| s.get("include_usage")));
     Ok(Prepared {
         prompt,
+        steer,
         mode,
         tools: !tools.is_empty(),
         stream,
@@ -807,6 +889,12 @@ impl Drop for Gen {
     }
 }
 
+/// The request's parser. Only a stream has its tool calls in pieces: an answer sent whole has no use
+/// for the start of a call that did not parse.
+fn parser(cfg: &ServerConfig, p: &Prepared) -> StreamParser {
+    StreamParser::with_tools(p.mode, p.tools).stream_args(p.stream && cfg.stream_tool_args)
+}
+
 async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError> {
     let unavailable = |msg: String| ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), msg);
     let Some(info) = app.engine.info() else {
@@ -819,6 +907,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         let app2 = app.clone();
         let text = p.prompt.clone();
         let parts = p.prediction.clone();
+        let steer = p.steer != 0;
         tokio::task::spawn_blocking(move || {
             // copy drafts: the prediction's ids, its parts kept apart by an id the engine never drafts
             let mut pred: Vec<u32> = Vec::new();
@@ -833,7 +922,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
             }
             pred.truncate(app2.cfg.prediction_max);
             let mut t = app2.sessions.lock().unwrap();
-            let (plan, released) = t.plan(&text, &app2.tok, app2.cfg.tokenize_threads);
+            let (plan, released) = t.plan(&text, steer, &app2.tok, app2.cfg.tokenize_threads);
             (plan, released, pred)
         })
         .await
@@ -868,6 +957,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         flags: FLAG_KEEP
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION },
+        steer: p.steer,
         n_top_logprobs: 0,
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
@@ -894,7 +984,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_tools(p.mode, p.tools),
+        parser: parser(&app.cfg, p),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -952,6 +1042,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         top_k: p.top_k,
         max_new_tokens: max_new,
         flags: crate::protocol::FLAG_IMAGES | if p.seed.is_some() { FLAG_SEED } else { 0 },
+        steer: p.steer,
         n_top_logprobs: 0,
         prefix_hint: 0,
         stop_ids: stop_ids.clone(),
@@ -974,7 +1065,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_tools(p.mode, p.tools),
+        parser: parser(&app.cfg, p),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1008,6 +1099,19 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     if let Err(refusal) = hold_image_rows(&app.cfg, &app.image_rows, &mut p) {
         return refusal;
     }
+    // The steered name is only served when the engine has a vector loaded (HelloEngine::caps): the
+    // alternative is answering it stock, which is the same prompt answered by a different model.
+    if p.steer != 0 {
+        if let Some(info) = app.engine.info() {
+            if info.caps & crate::protocol::CAP_STEER == 0 {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "server_error", "the engine cannot steer: no GLP vector is loaded");
+            }
+        }
+    }
+    if let Ok(mut s) = app.stats.lock() {
+        s.note(p.steer != 0, app.gate.waiting());
+        s.maybe_emit();
+    }
     // The parsed request is only read again by --dump-dir's record.
     let req = if app.cfg.dump_dir.is_some() { req } else { Value::Null };
     // While the engine is down (the ring lent to a job, or a restart) a request waits at the gate. A
@@ -1037,23 +1141,20 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     let created = now_secs();
     let model = app.cfg.model_name.clone();
     // non-streaming
-    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
+    let mut answer = ParsedMessage::default();
     let mut out = Vec::new();
     let (finish, usage) = loop {
         let end = gen.next(&mut out).await;
-        for d in out.drain(..) {
-            match d {
-                Delta::Reasoning(s) => reasoning.push_str(&s),
-                Delta::Content(s) => content.push_str(&s),
-                Delta::ToolCall(_, name, args) => calls.push(tool_call_json(app.cfg.encoding, None, app.random_hex(24), &name, args)),
-            }
-        }
+        out.drain(..).for_each(|d| answer.add(d));
         match end {
             None => continue,
             Some(Ok(x)) => break x,
             Some(Err(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
         }
     };
+    let ParsedMessage { content, reasoning_content: reasoning, tool_calls } = answer;
+    let calls: Vec<Value> =
+        tool_calls.into_iter().map(|(name, args)| tool_call_json(app.cfg.encoding, None, app.random_hex(24), &name, args)).collect();
     let mut message = json!({"role": "assistant",
         "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { json!(content) }});
     if p.mode == ThinkingMode::Thinking {
@@ -1134,6 +1235,12 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                     Delta::ToolCall(i, name, args) => {
                         json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, args)]})
                     }
+                    // in pieces, as OpenAI streams a call: its id, type and name with empty arguments,
+                    // then chunks that carry its index and the next of its arguments
+                    Delta::ToolCallStart(i, name) => {
+                        json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, String::new())]})
+                    }
+                    Delta::ToolArgs(i, piece) => json!({"tool_calls": [{"index": i, "function": {"arguments": piece}}]}),
                 };
                 if send(chunk(delta, None)).await.is_err() {
                     return; // client gone; dropping gen cancels the request
@@ -1170,6 +1277,8 @@ pub(crate) mod tests {
     pub(crate) fn cfg() -> ServerConfig {
         ServerConfig {
             model_name: "m".into(),
+            steer_model_name: None,
+            stats_interval: Duration::ZERO,
             api_key: None,
             max_tokens_cap: 32768,
             prediction: true,
@@ -1187,7 +1296,24 @@ pub(crate) mod tests {
             max_image_rows: crate::vision::DEFAULT_MAX_IMAGE_ROWS,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_image_rows_in_flight: crate::vision::DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT,
+            stream_tool_args: false,
         }
+    }
+
+    /// The served name picks the residual stream: the steered name asks for the projection, the stock
+    /// name does not, and a name this server does not serve is refused rather than answered stock.
+    #[test]
+    fn the_served_name_selects_the_stream() {
+        let mut two = cfg();
+        two.steer_model_name = Some("s".into());
+        let with = |model: Value| prepare(&two, &json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}));
+        assert_eq!(with(json!("m")).unwrap().steer, 0);
+        assert_eq!(with(json!("s")).unwrap().steer, 1);
+        assert_eq!(with(Value::Null).unwrap().steer, 0, "no model field: the stock name, as before");
+        let e = with(json!("nope")).err().unwrap();
+        assert!(e.contains("unknown model \"nope\""), "{e}");
+        // one name only (the default): the field is ignored, as it always was
+        assert_eq!(prepare(&cfg(), &json!({"model": "anything", "messages": [{"role": "user", "content": "hi"}]})).unwrap().steer, 0);
     }
 
     #[test]

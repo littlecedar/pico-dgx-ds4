@@ -7,7 +7,7 @@
 
 namespace fe {
 
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;
 constexpr const char* kDefaultSocket = "/tmp/dsgb10-engine.sock";
 
 enum MsgType : uint16_t {
@@ -44,7 +44,13 @@ enum SubmitFlags : uint32_t {
   // prompt[] (before the image part). Drafts only: the engine verifies every token. Only requests with a prediction
   // set it, and only a front-end started with --prediction; other SUBMITs are unchanged.
   kFlagPrediction = 16,
+  // GLP steering (docs/glp.md): 1 asks for the steered served name's projection, 0 for the stock path.
+  // SubmitHeader::reserved keeps its meaning (the prediction count under kFlagPrediction).
+  kFlagSteer = 32,
 };
+
+// The most prediction tokens a SUBMIT may carry; a longer count is refused rather than parsed.
+constexpr uint32_t kMaxPrediction = 65536;
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
 // its rows (the encoder's: IMAGE_START, the aligner rows with IMAGE_NEW_LINE after each grid row,
@@ -76,6 +82,21 @@ struct SubmitHeader {
   uint32_t reserved;         // kFlagPrediction: the prediction's token ids after prompt[]; else 0
 };
 
+// A SUBMIT's two independent request bits and the count `reserved` is read for. `steer` and
+// `prediction` may both be set; `reserved` means nothing unless `prediction` is.
+struct SubmitWire {
+  bool steer;
+  bool prediction;
+  uint32_t n_prediction;
+};
+// false: the prediction count is past kMaxPrediction (the frame is refused, not parsed).
+inline bool submit_wire(const SubmitHeader& h, SubmitWire* w) {
+  w->steer = (h.flags & kFlagSteer) != 0;
+  w->prediction = (h.flags & kFlagPrediction) != 0;
+  w->n_prediction = w->prediction ? h.reserved : 0;
+  return w->n_prediction <= kMaxPrediction;
+}
+
 struct Cancel {
   uint64_t req_id;
 };
@@ -91,6 +112,13 @@ struct HelloEngine {
   uint32_t eos_id;
   uint32_t max_sessions;  // resident sessions rank 0 can hold (advisory)
   uint32_t name_len;      // bytes of model/engine name that follow
+  uint32_t caps;          // EngineCaps: what this engine can do for the front-end
+};
+
+// HelloEngine::caps bits. A front-end configured for a capability the engine lacks refuses to start
+// rather than serving the request unsteered.
+enum EngineCaps : uint32_t {
+  kCapSteer = 1,  // a GLP vector is loaded: kFlagSteer may be set
 };
 
 enum TokensFlags : uint32_t {
@@ -135,11 +163,13 @@ static_assert(sizeof(HelloFe) == 8);
 static_assert(sizeof(SubmitHeader) == 72);
 static_assert(offsetof(SubmitHeader, temperature) == 32);
 static_assert(offsetof(SubmitHeader, n_prompt) == 64);
-static_assert(sizeof(HelloEngine) == 24);
+static_assert(sizeof(HelloEngine) == 28);
 static_assert(sizeof(TokensHeader) == 16);
 static_assert(sizeof(TopLogprob) == 8);
 static_assert(sizeof(ImageSpan) == 16);
 static_assert(sizeof(DoneHeader) == 56);
 static_assert(offsetof(DoneHeader, queue_us) == 24);
+static_assert(offsetof(HelloEngine, name_len) == 20);
+static_assert(offsetof(HelloEngine, caps) == 24);
 
 }  // namespace fe

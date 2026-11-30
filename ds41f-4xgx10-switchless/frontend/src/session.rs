@@ -24,6 +24,9 @@ const PROMPT_SLACK: usize = 16;
 
 struct Session {
     text: String,
+    /// the GLP-steered served name's requests never continue a stock session's KV, or the other way
+    /// round: the state was computed from a different residual stream
+    steer: bool,
     ids: Vec<u32>,
     /// ends[i] = byte length of the text of ids[..=i]
     ends: Vec<usize>,
@@ -89,7 +92,7 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-const TABLE_MAGIC: &[u8; 8] = b"DSFT0001";
+const TABLE_MAGIC: &[u8; 8] = b"DSFT0002";
 
 fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(1469598103934665603u64, |h, &x| (h ^ x as u64).wrapping_mul(1099511628211))
@@ -158,6 +161,7 @@ impl SessionTable {
             for &x in &s.ids {
                 body.extend(x.to_le_bytes());
             }
+            body.push(u8::from(s.steer));
         }
         let mut f = TABLE_MAGIC.to_vec();
         for v in [now, self.next_id, self.clock, n, body.len() as u64, fnv(&body)] {
@@ -229,6 +233,7 @@ impl SessionTable {
             let n_ids = r.u64()? as usize;
             let raw = r.take(n_ids.checked_mul(4).ok_or("a bad count")?)?;
             let ids: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let steer = r.take(1)?[0] != 0;
             let Ok(text) = std::str::from_utf8(text) else { continue };
             let vocab = tok.vocab_size() as u32;
             if id == 0 || now.saturating_sub(t_used) > max_age_s || prompt_len > text.len() || ids.iter().any(|&x| x >= vocab) {
@@ -243,7 +248,7 @@ impl SessionTable {
             if at != text.len() || tok.decode_bytes(&ids) != text.as_bytes() {
                 continue; // another tokenizer's ids
             }
-            got.insert(id, Session { text: text.to_string(), ids, ends, prompt_len, busy: false, last_used, t_used });
+            got.insert(id, Session { text: text.to_string(), steer, ids, ends, prompt_len, busy: false, last_used, t_used });
         }
         if r.at != body.len() {
             return Err("a bad body".into());
@@ -264,10 +269,13 @@ impl SessionTable {
 
     /// Choose the session and the token ids for a prompt. The chosen session is busy until
     /// `finish` or `abandon`. Returns the plan and the sessions to RELEASE on the engine.
-    pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
+    pub fn plan(&mut self, text: &str, steer: bool, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
         self.clock += 1;
         let mut top: Option<(u64, usize)> = None;
         for (&id, s) in &self.sessions {
+            if s.steer != steer {
+                continue;  // another residual stream: its KV cannot serve this request
+            }
             let n = common_prefix(text.as_bytes(), s.text.as_bytes());
             if n > 0 && top.map_or(true, |(_, bn)| n > bn) {
                 top = Some((id, n));
@@ -316,6 +324,7 @@ impl SessionTable {
         let clock = self.clock;
         let s = self.sessions.entry(plan.session_id).or_insert_with(|| Session {
             text: String::new(),
+            steer,
             ids: Vec::new(),
             ends: Vec::new(),
             prompt_len: 0,
@@ -397,14 +406,14 @@ mod tests {
         let mut t = SessionTable::new(8, 1 << 20);
         let sys = "<｜begin▁of▁sentence｜><｜System｜>You are a careful assistant who answers briefly and well.";
         let p1 = format!("{sys}<｜User｜>hello<｜Assistant｜></think>");
-        let (plan, _) = t.plan(&p1, &tok, 1);
+        let (plan, _) = t.plan(&p1, false, &tok, 1);
         assert_eq!(plan.ids, tok.encode(&p1));
         // the model spelled "Hi there" in single letters, which BPE would never produce
         let mut gen: Vec<u32> = "Hi there".chars().map(|c| tok.encode(&c.to_string())[0]).collect();
         gen.push(tok.token_id("<｜end▁of▁sentence｜>").unwrap());
         t.finish(plan.session_id, &p1, &plan.ids, &gen, &tok);
         let p2 = format!("{p1}Hi there<｜end▁of▁sentence｜><｜User｜>next<｜Assistant｜></think>");
-        let (plan2, _) = t.plan(&p2, &tok, 1);
+        let (plan2, _) = t.plan(&p2, false, &tok, 1);
         assert_eq!(plan2.session_id, plan.session_id);
         let mut want = plan.ids.clone();
         want.extend(&gen);
@@ -414,7 +423,7 @@ mod tests {
         assert_eq!(tok.decode(&plan2.ids), p2);
         // the same system prompt in another conversation forks instead of taking over the session
         let p3 = format!("{sys}<｜User｜>something else entirely<｜Assistant｜></think>");
-        let (plan3, _) = t.plan(&p3, &tok, 1);
+        let (plan3, _) = t.plan(&p3, false, &tok, 1);
         assert_ne!(plan3.session_id, plan.session_id);
         assert_eq!(plan3.base_session_id, plan.session_id);
         assert_eq!(tok.decode(&plan3.ids), p3);
@@ -430,12 +439,12 @@ mod tests {
             format!("<｜begin▁of▁sentence｜><｜System｜>{body}Current date and time: Monday, October 12, 2026 at {time}\n\n## Tools\n\nnone<｜User｜>{msg}<｜Assistant｜></think>")
         };
         let a = conv("09:14:08 AM", "fix the build");
-        let (pa, _) = t.plan(&a, &tok, 1);
+        let (pa, _) = t.plan(&a, false, &tok, 1);
         assert_eq!(pa.describe(a.len()), format!("session {}, new: no session shares a byte", pa.session_id));
         t.finish(pa.session_id, &a, &pa.ids, &tok.encode("Done."), &tok);
         // another conversation, a minute later: a fork of the first, which has every id before the time
         let b = conv("09:15:31 AM", "write the tests");
-        let (pb, _) = t.plan(&b, &tok, 1);
+        let (pb, _) = t.plan(&b, false, &tok, 1);
         assert_eq!(pb.base_session_id, pa.session_id);
         assert_eq!(pb.ids, tok.encode(&b), "the ids are a cold run's");
         let head = tok.encode(&b[..b.find("09:15").unwrap()]).len();
@@ -445,19 +454,54 @@ mod tests {
         assert!(d.ends_with(&format!("of {} bytes, {} ids in common", b.len(), pb.common)), "{d}");
         // the next turn of the first: in place
         let a2 = format!("{a}Done.<｜end▁of▁sentence｜><｜User｜>thanks<｜Assistant｜></think>");
-        let (pa2, _) = t.plan(&a2, &tok, 1);
+        let (pa2, _) = t.plan(&a2, false, &tok, 1);
         assert_eq!(pa2.session_id, pa.session_id);
         assert!(pa2.describe(a2.len()).starts_with(&format!("session {} in place: it shares ", pa.session_id)));
         t.finish(pa2.session_id, &a2, &pa2.ids, &tok.encode("Sure."), &tok);
         // a prompt that shares only the BOS and a few bytes: a new session, which names no base
         let c = "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜></think>";
-        let (pc, _) = t.plan(c, &tok, 1);
+        let (pc, _) = t.plan(c, false, &tok, 1);
         assert_eq!(pc.base_session_id, 0);
         let n = common_prefix(c.as_bytes(), a.as_bytes());
         assert!(n > 0 && n < MIN_SHARED);
         let d = pc.describe(c.len());
         assert!(d.starts_with(&format!("session {}, new: the best match, session ", pc.session_id)), "{d}");
         assert!(d.ends_with(&format!(", shares {n} bytes (under 64)")), "{d}");
+    }
+
+    /// A steered request and a stock one never share a session: their KV came from different residual
+    /// streams, so the steered prompt that extends the stock text must start afresh, not reuse its ids.
+    #[test]
+    fn steered_and_stock_sessions_never_share() {
+        let Ok(tok) = Tokenizer::from_file(TOKENIZER) else { return };
+        let mut t = SessionTable::new(8, 1 << 20);
+        let p1 = "<｜System｜>You are a careful assistant who answers briefly and well.<｜User｜>hello<｜Assistant｜></think>";
+        let (stock, _) = t.plan(p1, false, &tok, 1);
+        t.finish(stock.session_id, p1, &stock.ids, &tok.encode("Hi there."), &tok);
+        let p2 = format!("{p1}Hi there.<｜User｜>next<｜Assistant｜></think>");
+        let (steered, _) = t.plan(&p2, true, &tok, 1);
+        assert_ne!(steered.session_id, stock.session_id, "a steered request must not continue the stock session");
+        assert_eq!((steered.reused, steered.common), (0, 0), "nothing of another stream's KV is taken");
+        // the same prompt on the stock name still finds its own session, in place
+        let (again, _) = t.plan(&p2, false, &tok, 1);
+        assert_eq!(again.session_id, stock.session_id);
+        assert!(again.reused > 0);
+        // and the flag is written and read back: a reloaded steered session is steered
+        let dir = std::env::temp_dir().join(format!("dsfront-steer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("front.table");
+        t.finish(steered.session_id, &p2, &steered.ids, &tok.encode("Sure."), &tok);
+        assert_eq!(t.save(&path, 3600), Ok(2));
+        let mut u = SessionTable::new(8, 1 << 20);
+        assert_eq!(u.load(&path, &tok, 3600), Ok(2));
+        let p3 = format!("{p2}Sure.</think>thanks</think>");
+        let (stock3, _) = u.plan(&p3, false, &tok, 1);
+        assert_eq!(stock3.session_id, stock.session_id);
+        let (steered3, _) = u.plan(&p3, true, &tok, 1);
+        assert_eq!(steered3.session_id, steered.session_id, "the loaded table kept the flag");
+        assert!(steered3.reused > 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -469,10 +513,10 @@ mod tests {
         let path = dir.join("front.table");
         let mut t = SessionTable::new(8, 1 << 20);
         let p1 = "<｜begin▁of▁sentence｜><｜System｜>You are a careful assistant who answers briefly and well.<｜User｜>hello<｜Assistant｜></think>";
-        let (plan, _) = t.plan(p1, &tok, 1);
+        let (plan, _) = t.plan(p1, false, &tok, 1);
         let gen = tok.encode("Hi there.");
         t.finish(plan.session_id, p1, &plan.ids, &gen, &tok);
-        let (busy, _) = t.plan("<｜begin▁of▁sentence｜><｜System｜>Another conversation, still in its request, which is not saved.", &tok, 1);
+        let (busy, _) = t.plan("<｜begin▁of▁sentence｜><｜System｜>Another conversation, still in its request, which is not saved.", false, &tok, 1);
         let repo = dir.join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::create_dir(repo.join("run")).unwrap();
@@ -489,7 +533,7 @@ mod tests {
         assert!(!path.exists(), "the file goes once read");
         assert!(u.next_id > busy.session_id, "ids go on after the saved table's");
         let p2 = format!("{p1}Hi there.<｜User｜>next<｜Assistant｜></think>");
-        let (plan2, _) = u.plan(&p2, &tok, 1);
+        let (plan2, _) = u.plan(&p2, false, &tok, 1);
         assert_eq!(plan2.session_id, plan.session_id);
         assert_eq!(plan2.reused, plan.ids.len() + gen.len());
         assert_eq!(tok.decode(&plan2.ids), p2);

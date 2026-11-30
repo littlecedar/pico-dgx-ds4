@@ -97,6 +97,7 @@ void apply_state(model::Model& m, const StateOp& o) {
 
 void apply_ops(model::Model& m, const Cmd& c) {
   if (c.slot >= 0) m.use_slot(c.slot);
+  m.use_steer(c.steer);  // GLP: the commands after this one steer (docs/glp.md)
   std::vector<int> pin;
   for (int i = 0; i < c.n_ops; ++i) {
     pin.push_back(c.ops[i].h);
@@ -148,7 +149,12 @@ uint64_t run_prefill(model::Model& m, const Cmd& c) {
 
 uint64_t run_rows(model::Model& m, const Cmd& c) {
   uint64_t n;
-  if (m.spec()) {  // the rows go into the draft module's windows too
+  // GLP (docs/glp.md): a steered command never takes the spec path. spec.cu's graphs are captured
+  // unsteered and its entry points refuse a steered step, and decode_one/decode_batch already keep a
+  // steered flight off it; this is the rows path they hand a short prompt to. Without the guard a
+  // steered prompt of at most --small-rows rows aborts the engine (measured 2026-11-24: "model: a
+  // speculative step of a steered request" on the OEA arm, a 5-token steered prompt).
+  if (m.spec() && !c.steer) {  // the rows go into the draft module's windows too
     model::SpecCfg sc;
     sc.max_drafts = 0;
     sc.pos_end = c.pos0 + c.rows + 1;
@@ -586,6 +592,7 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
       }
       b.tokens[r] = j == 0 ? e[k].token : -1 - last_row[k];  // the step before holds its row
       b.pos[r] = pos, b.slot[r] = e[k].slot, b.sess[r] = r, b.sp[r] = e[k].sp;
+      b.steer[r] = e[k].steer;
       s.ent[r] = k;
       last_row[k] = r;
       ++launched[k];

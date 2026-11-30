@@ -11,6 +11,7 @@
 
 #include "comm/ring.h"
 #include "engram/engram.h"
+#include "model/glp.h"
 #include "model/config.h"
 #include "model/ops.h"
 #include "weights/loader.h"
@@ -58,6 +59,7 @@ struct Sink;
 struct Batch {
   int R = 0, nsess = 0;
   int32_t tokens[kMaxRows] = {}, pos[kMaxRows] = {}, slot[kMaxRows] = {}, sess[kMaxRows] = {};
+  int32_t steer[kMaxRows] = {};  // 1: the row is steered with the GLP vector (a mixed batch is legal)
   Sampling sp[ops::kMaxSess];
   uint32_t flags = 0;
   Sink* sink = nullptr;
@@ -188,10 +190,18 @@ class Model {
   size_t code_head(int* raw_tiles = nullptr);
   // The Engram row store of this rank (owned by the caller).
   void set_engram(const engram::HashMap* map, engram::Store* store);
+  // That store, for the stats line (nullptr before set_engram, or with --no-engram).
+  const engram::Store* engram_store() const;
+  // GLP steering (model/glp.h, docs/glp.md): the vector, uploaded once, layer L's direction at glp_dev +
+  // L * kDim. Never set: every request runs the stock stream.
+  void set_glp(const glp::Glp& g);
+  bool glp_loaded() const;
   // Session slots (Options::slots). From now on the eager paths (prefill chunks, the state operations,
   // snapshots) act on slot s, and the steps launched have their rows in slot s. Every rank must make the
   // same calls. Slot 0 at the start.
   void use_slot(int s);
+  // GLP (docs/glp.md): the commands after this one steer (Cmd::steer); returns the previous value.
+  int use_steer(int on);
   int slot() const;
   int slots() const;
   int slot_ctx(int s) const;  // positions slot s holds (Options::big_slots)

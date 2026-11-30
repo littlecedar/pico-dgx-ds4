@@ -85,6 +85,11 @@ impl Gate {
         })
     }
 
+    /// Requests waiting at the gate now (the queue depth of a `stats:` line).
+    pub fn waiting(&self) -> u32 {
+        self.st.lock().map(|s| s.waiting).unwrap_or(0)
+    }
+
     pub fn hold_limit(&self) -> Duration {
         self.hold
     }

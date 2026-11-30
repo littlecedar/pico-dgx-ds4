@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -18,6 +19,7 @@
 #include "comm/collectives.h"
 #include "common/check.h"
 #include "kernels/dsk.h"
+#include "model/glp.h"
 #include "model/model.h"
 #include "model/ops.h"
 
@@ -180,7 +182,7 @@ struct Model::Impl {
 
   // captured steps: one graph per (rows, context bucket), captured on first use (up to kMaxRows rows: a row
   // count never used costs nothing); a row count runs eagerly once first
-  std::map<std::pair<int, int>, cudaGraphExec_t> graphs;
+  std::map<std::tuple<int, int, int>, cudaGraphExec_t> graphs;  // (rows, context, cur_steer)
   bool warm[kMaxRows + 1] = {};
   // side streams: the mHC mixes (sa); the window/compressed KV writes and the indexer's head weights (sb)
   cudaStream_t sa = nullptr, sb = nullptr;
@@ -243,6 +245,19 @@ struct Model::Impl {
   std::unique_ptr<detail::Spec> spec;
   bool mh_on = false;  // capturing a spec step: main_hidden at the inputs of layers 37-39
   void spec_copy_save(int k, int R, cudaStream_t s);  // copy drafts: a wide spec body keeps kv source k's projections
+  // GLP steering (model/glp.h, docs/glp.md): the vector as loaded, and layer L's direction on the device at
+  // glp_dev + L * kDim. cur_steer is the StepIn::steer of the command in flight (0/1; per row on the device),
+  // so it is part of a captured step's identity (graph()).
+  model::glp::Glp glp{};
+  bf16* glp_dev = nullptr;
+  int cur_steer = 0;
+  bool steer_on(int L) const { return cur_steer != 0 && glp.steered(L); }
+  // The GLP flag of the commands after this one; returns the previous one.
+  int use_steer(int on) {
+    const int was = cur_steer;
+    cur_steer = on ? 1 : 0;
+    return was;
+  }
   // stack4, the certified head (DSGB10_CERT=1; one-session spec steps whose rows are all greedy without top logprobs):
   // a coarse read of every vocabulary row (the drafter's FP8 copy of the head) with a rigorous bound per row, one
   // cross-rank threshold per step row, and the exact head kernel on the CTAs that the bound cannot exclude. The

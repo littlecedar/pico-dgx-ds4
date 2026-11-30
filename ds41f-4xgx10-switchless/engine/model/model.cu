@@ -1047,6 +1047,7 @@ ops::StepIn& Model::Impl::next_in(uint64_t n, int R, int pos0, const int32_t* to
     in.pos[r] = pos0 + R - 1 - d / pos_group * pos_stride - d % pos_group;
     in.slot[r] = cur_unit;
     in.sess[r] = 0;
+    in.steer[r] = cur_steer;
   }
   for (ops::StepSamp& s : in.samp) s = samp_of(sp);
   in.rows = R;
@@ -1117,11 +1118,15 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
   const uint64_t n = n_steps;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);  // its StepIn slot has been read
   ops::StepIn& in = in_h[n % ops::kInSlots];
+  int any_steer = 0;
   for (int r = 0; r < kMaxRows; ++r) {  // the entries past R repeat the last row's
     const int q = std::min(r, R - 1);
     in.tokens[r] = r < R ? b.tokens[r] : 0;
     in.pos[r] = b.pos[q], in.slot[r] = unit_of[b.slot[q]], in.sess[r] = b.sess[q];
+    in.steer[r] = r < R ? (b.steer[q] ? 1 : 0) : 0;
+    if (r < R && b.steer[r]) any_steer = 1;
   }
+  cur_steer = any_steer;  // the step's launches (and its graph) depend on it
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.nsess - 1)]);
   in.rows = R;
   in.nsess = b.nsess;
@@ -1215,7 +1220,8 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
 }
 
 cudaGraphExec_t Model::Impl::graph(int R, int ctx) {
-  const auto key = std::make_pair(R, ctx);
+  // a steered step launches kernels a stock one does not: its graph is its own (docs/glp.md)
+  const auto key = std::make_tuple(R, ctx, cur_steer);
   const auto it = graphs.find(key);
   if (it != graphs.end()) return it->second;
   cudaGraph_t g;
@@ -1450,6 +1456,12 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
     if (fresh) attn::hc_pre(U(x), pm[L & 1], R, nullptr, U(yraw), nullptr, st);
     attention(L, R, ctx, dumps, sub_in, sink, pos0);
     ffn(L, R, dumps, sink, pos0);
+    // GLP steering (docs/glp.md): the fold is in x now. Steer the four copies, then let the next layer's
+    // collapse (and the head's) see the steered stream, with the mix the fold used.
+    if (steer_on(L)) {
+      ops::steer_rows(x, glp_dev + (size_t)L * kDim, glp.alpha, R, in_d->steer, st);
+      attn::hc_pre(U(x), pm[(L + 1) & 1], R, nullptr, U(yraw), nullptr, st);
+    }
   }
   if (sc) join(sc);
   // final norm (fused into the vocab-split head; yraw is the final collapse) and the sampling
@@ -1498,6 +1510,7 @@ void Model::bind(dsw::WeightFile& wf, comm::Ring& ring) { d_->bind(wf, ring); }
 void Model::bind_ring2(comm::Ring& ring) { d_->ch2 = ring.dev(), d_->has_ch2 = true; }
 size_t Model::code_head(int* raw_tiles) { return d_->code_head(raw_tiles); }
 void Model::use_slot(int s) { d_->use_slot(s); }
+int Model::use_steer(int on) { return d_->use_steer(on); }
 int Model::slot() const { return d_->cur_slot; }
 int Model::slots() const { return d_->nslots; }
 int Model::slot_ctx(int s) const { return d_->slot_ctx_[s]; }
@@ -1505,6 +1518,27 @@ void Model::set_engram(const engram::HashMap* map, engram::Store* store) {
   d_->emap = map;
   d_->store = store;
 }
+const engram::Store* Model::engram_store() const { return d_->store; }
+// GLP steering (model/glp.h): the table once, layer L's direction at glp_dev + L * kDim. A layer the file
+// does not steer gets a zero row, which the kernel would read only if the mask said to.
+void Model::set_glp(const glp::Glp& g) {
+  if (!d_->bound) die("model: glp before bind");
+  if (d_->glp.any()) die("model: glp set twice");
+  if (g.dim != kDim) die("model: a GLP vector of %d dimensions (this model's %d)", g.dim, kDim);
+  if (g.layers != kLayers) die("model: a GLP vector for %d layers (this model's %d)", g.layers, kLayers);
+  d_->glp = g;
+  d_->glp_dev = dalloc<bf16>((size_t)kLayers * kDim);
+  std::vector<bf16> all((size_t)kLayers * kDim, __float2bfloat16(0.f));
+  for (int L = 0; L < kLayers; ++L)
+    if (g.steered(L))
+      for (int i = 0; i < kDim; ++i) all[(size_t)L * kDim + i] = __float2bfloat16(g.at(L)[i]);
+  CUDA_CHECK(cudaMemcpy(d_->glp_dev, all.data(), all.size() * 2, cudaMemcpyHostToDevice));
+  int n = 0;
+  for (int L = 0; L < kLayers; ++L) n += g.steered(L) ? 1 : 0;
+  if (d_->rank == 0) std::printf("rank 0: glp: %d directions of %d layers, alpha %.3f, %.1f MB\n", n, kLayers, g.alpha,
+                                 all.size() * 2 / 1e6);
+}
+bool Model::glp_loaded() const { return d_->glp.any(); }
 uint64_t Model::launch(int R, int pos0, const int32_t* tokens, const Sampling& sp, uint32_t flags, Sink* sink) {
   return d_->launch(R, pos0, tokens, sp, flags, sink);
 }

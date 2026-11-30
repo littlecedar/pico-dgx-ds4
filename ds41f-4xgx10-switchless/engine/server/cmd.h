@@ -77,6 +77,9 @@ struct Cmd {
   // >= 0: the session slot (Model::use_slot) this command and the ones after it act on, from its state
   // operations on; -1: the one before
   int32_t slot = -1;
+  // GLP steering (docs/glp.md): 1: this command's rows are steered with the vector (a prefill chunk, a
+  // decode loop's steps); 0: the stock stream. Every rank must pass the same.
+  int32_t steer = 0;
   // the store's handles of the sessions live in the slots (0: none): pinned like the command's own, so
   // that no allocation evicts the stored part of a session whose working state a slot holds
   int32_t live[model::kMaxSlots] = {};
@@ -199,6 +202,7 @@ struct BatchEntry {
   int32_t snap_every = 0;
   int32_t n_stop = 0;
   int32_t stop[kMaxStop] = {};
+  int32_t steer = 0;  // 1: the entry's rows are steered (docs/glp.md; a mixed batch is legal)
   model::Sampling sp{};
   double spec_tok = 1, spec_ms = 0;  // kCmdSpecBatch: the entry's drafts' rate (SpecRate) to start from
 };

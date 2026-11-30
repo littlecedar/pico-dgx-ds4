@@ -643,6 +643,28 @@ int main(int argc, char** argv) {
     std::printf("rank %d: the head coded in %.2f s: %.1f MB in place of %.1f (%d tiles raw)\n", a.rank, now_s() - t1,
                 hb / 1e6, (double)model::kVocabPart * model::kDim * 2 / 1e6, raw);
   }
+  // GLP steering (docs/glp.md): WEIGHTLESS_STEER_PATH names a GGUF vector, WEIGHTLESS_STEER_ALPHA overrides
+  // its alpha and WEIGHTLESS_STEER_LAYERS the steered layers ("1,2,3" or "1-39"). Every rank loads the same
+  // file; a file this runtime cannot apply exactly stops the boot, before any request can be served stock
+  // under a steered name. WEIGHTLESS_STEER_MODEL is the name the front-end serves it under (the log's).
+  bool steer_ok = false;
+  std::string steer_name;
+  if (const char* gp = getenv("WEIGHTLESS_STEER_PATH"); gp && *gp) {
+    const double tg = now_s();
+    try {
+      model::glp::Glp g = model::glp::read(gp, model::kLayers, model::kDim);
+      if (const char* av = getenv("WEIGHTLESS_STEER_ALPHA"); av && *av) g.alpha = (float)std::atof(av);
+      if (!(g.alpha >= 0.f && g.alpha <= 1.f)) die("main: WEIGHTLESS_STEER_ALPHA %g, not 0..1", (double)g.alpha);
+      if (const char* lv = getenv("WEIGHTLESS_STEER_LAYERS"); lv && *lv) model::glp::restrict_layers(g, lv);
+      m.set_glp(g);
+      steer_ok = true;
+      if (const char* nv = getenv("WEIGHTLESS_STEER_MODEL"); nv && *nv) steer_name = nv;
+      if (a.rank == 0) std::printf("rank 0: GLP steering: %s in %.1f ms\n", gp, 1e3 * (now_s() - tg));
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "main: GLP steering refused: %s\n", e.what());
+      std::exit(2);
+    }
+  }
   // 4. Engram
   std::unique_ptr<engram::HashMap> emap;
   std::unique_ptr<engram::Store> store;
@@ -774,6 +796,8 @@ int main(int argc, char** argv) {
     std::copy(a.spec_cost, a.spec_cost + 3, so.spec_cost);
     so.spec_gate = a.spec_gate;
     so.profile_from_req = a.profile_from_req;
+    so.steer_ok = steer_ok, so.steer_name = steer_name;
+    if (const char* sv = getenv("WEIGHTLESS_STATS_INTERVAL"); sv && *sv) so.stats_every = std::atof(sv);
     std::copy(a.spec_row_ms, a.spec_row_ms + model::ops::kDrafts + 1, so.spec_row_ms);
     const int rc = serve(m, ring, wd, so);
     mem_report(a.rank, "stopped");

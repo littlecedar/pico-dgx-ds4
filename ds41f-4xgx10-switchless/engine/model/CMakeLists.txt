@@ -10,6 +10,11 @@ target_link_libraries(coll_tests dsmodel)
 add_executable(spec_batch_test tests/spec_batch_test.cu)
 target_include_directories(spec_batch_test PRIVATE ${CMAKE_SOURCE_DIR})
 
+# GLP steering (docs/glp.md): the vector reader (glp.h) against a synthetic GGUF and the real file's shape,
+# and its arithmetic against a reference; host only, no GPU. Pass the vector's path to run the real-file check.
+add_executable(glp_test tests/glp_test.cu)
+target_include_directories(glp_test PRIVATE ${CMAKE_SOURCE_DIR})
+
 # Profiling builds (-DDSGB10_NVTX=ON): NVTX ranges per turn, chunk, layer and part for nsys (model/nvtx.h),
 # and DSGB10_ROUTE_DUMP (model/prefill.cu). The ranges cost nothing without a profiler attached.
 option(DSGB10_NVTX "NVTX ranges in the model and the server, for nsys" OFF)

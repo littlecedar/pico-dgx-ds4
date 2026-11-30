@@ -4,7 +4,7 @@
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const DEFAULT_SOCKET: &str = "/tmp/dsgb10-engine.sock";
 /// Up to 100 image spans, plus room for a 1M-token prompt and framing.
 pub const MAX_FRAME: usize = crate::vision::MAX_IMAGES * crate::vision::MAX_IMAGE_ROWS * crate::vision::IMAGE_DIM * 2 + (8 << 20);
@@ -29,6 +29,9 @@ pub const FLAG_IMAGES: u32 = 8;
 /// reserved word. Drafts only (the engine verifies every token); only requests with a prediction set
 /// it, and only with `--prediction`.
 pub const FLAG_PREDICTION: u32 = 16;
+/// GLP steering: the request asks for the steered served name's projection. The header's reserved
+/// word keeps its meaning (the prediction count under FLAG_PREDICTION).
+pub const FLAG_STEER: u32 = 32;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
@@ -65,6 +68,8 @@ pub struct Submit {
     pub top_k: u32,
     pub max_new_tokens: u32,
     pub flags: u32,
+    /// GLP steering: 1 asks for the steered served name's projection, 0 for the stock path
+    pub steer: u32,
     pub n_top_logprobs: u32,
     pub prefix_hint: u32,
     pub stop_ids: Vec<u32>,
@@ -107,7 +112,12 @@ pub struct HelloEngine {
     pub eos_id: u32,
     pub max_sessions: u32,
     pub name: String,
+    /// EngineCaps: bit 0 (`CAP_STEER`) = a GLP vector is loaded and `FLAG_STEER` may be set
+    pub caps: u32,
 }
+
+/// `HelloEngine::caps` bit 0: the engine can steer a request.
+pub const CAP_STEER: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tokens {
@@ -196,7 +206,9 @@ impl Frame {
                 w.0.reserve_exact(SUBMIT_FIXED + 4 * (s.stop_ids.len() + s.prompt.len() + npred as usize) + s.images.as_ref().map_or(0, Vec::len));
                 w.u64(s.req_id).u64(s.session_id).u64(s.base_session_id).u64(s.seed);
                 w.f32(s.temperature).f32(s.top_p).u32(s.top_k).u32(s.max_new_tokens);
-                w.u32(s.flags).u32(s.n_top_logprobs).u32(s.prefix_hint);
+                w.u32((s.flags & !FLAG_STEER) | if s.steer != 0 { FLAG_STEER } else { 0 })
+                    .u32(s.n_top_logprobs)
+                    .u32(s.prefix_hint);
                 w.u32(s.stop_ids.len() as u32).u32(s.prompt.len() as u32).u32(npred);
                 w.u32s(&s.stop_ids).u32s(&s.prompt);
                 if npred > 0 {
@@ -220,7 +232,7 @@ impl Frame {
             Frame::HelloEngine(h) => {
                 let mut w = W::new(T_HELLO_ENGINE);
                 w.u32(h.version).u32(h.max_context).u32(h.vocab_size).u32(h.eos_id).u32(h.max_sessions);
-                w.u32(h.name.len() as u32);
+                w.u32(h.name.len() as u32).u32(h.caps);
                 w.0.extend_from_slice(h.name.as_bytes());
                 w.finish()
             }
@@ -269,12 +281,14 @@ impl Frame {
                 let top_p = r.f32()?;
                 let top_k = r.u32()?;
                 let max_new_tokens = r.u32()?;
-                let flags = r.u32()?;
+                let raw_flags = r.u32()?;
+                let flags = raw_flags & !FLAG_STEER; // the steer bit lives in Submit::steer
                 let n_top_logprobs = r.u32()?;
                 let prefix_hint = r.u32()?;
                 let n_stop = r.u32()? as usize;
                 let n_prompt = r.u32()? as usize;
                 let n_pred = r.u32()? as usize;
+                let steer = if raw_flags & FLAG_STEER != 0 { 1 } else { 0 };
                 let stop_ids = r.u32s(n_stop)?;
                 let prompt = r.u32s(n_prompt)?;
                 let prediction = if flags & FLAG_PREDICTION != 0 { r.u32s(n_pred)? } else { Vec::new() };
@@ -311,6 +325,7 @@ impl Frame {
                     top_k,
                     max_new_tokens,
                     flags,
+                    steer,
                     n_top_logprobs,
                     prefix_hint,
                     stop_ids,
@@ -328,8 +343,9 @@ impl Frame {
                 let eos_id = r.u32()?;
                 let max_sessions = r.u32()?;
                 let n = r.u32()? as usize;
+                let caps = r.u32()?;
                 let name = String::from_utf8_lossy(r.bytes(n)?).into_owned();
-                Frame::HelloEngine(HelloEngine { version, max_context, vocab_size, eos_id, max_sessions, name })
+                Frame::HelloEngine(HelloEngine { version, max_context, vocab_size, eos_id, max_sessions, name, caps })
             }
             T_TOKENS => {
                 let req_id = r.u64()?;
@@ -431,6 +447,7 @@ mod tests {
             top_p: 1.0,
             top_k: 0,
             max_new_tokens: 8,
+            steer: 0,
             flags: FLAG_IMAGES,
             n_top_logprobs: 0,
             prefix_hint: 0,
@@ -467,6 +484,7 @@ mod tests {
             top_p: 1.0,
             top_k: 0,
             max_new_tokens: 8,
+            steer: 0,
             flags: FLAG_IMAGES,
             n_top_logprobs: 0,
             prefix_hint: 0,
@@ -499,12 +517,65 @@ mod tests {
     }
 
     #[test]
+    fn hello_engine_carries_caps() {
+        let h = HelloEngine { version: VERSION, max_context: 1 << 20, vocab_size: 100, eos_id: 1, max_sessions: 64, name: "engine".into(), caps: CAP_STEER };
+        assert_eq!(Frame::decode(T_HELLO_ENGINE, &Frame::HelloEngine(h.clone()).encode()[8..], |_| 0).unwrap(), Frame::HelloEngine(h));
+    }
+
+    #[test]
+    fn steer_and_prediction_are_independent() {
+        // (steer 0/1) x (prediction 0/1): the steer bit is a flag, the prediction count stays in
+        // the reserved word, and neither changes the frame's length or the other field.
+        let base = Submit {
+            req_id: 7,
+            session_id: 9,
+            base_session_id: 3,
+            seed: 42,
+            steer: 0,
+            temperature: 0.5,
+            top_p: 0.95,
+            top_k: 20,
+            max_new_tokens: 100,
+            flags: FLAG_SEED | FLAG_KEEP,
+            n_top_logprobs: 0,
+            prefix_hint: 5,
+            stop_ids: vec![1],
+            prompt: vec![0, 10, 20],
+            images: None,
+            prediction: Vec::new(),
+        };
+        for steer in 0..2 {
+            for pred in 0..2 {
+                let mut s = base.clone();
+                s.steer = steer;
+                s.flags |= if pred != 0 { FLAG_PREDICTION } else { 0 };
+                s.prediction = if pred != 0 { vec![5, 6] } else { Vec::new() };
+                let b = Frame::Submit(s.clone()).encode();
+                assert_eq!(b.len(), 8 + 72 + 4 + 12 + if pred != 0 { 8 } else { 0 });
+                let word = |at: usize| u32::from_le_bytes(b[8 + at..8 + at + 4].try_into().unwrap());
+                assert_eq!(word(48) & FLAG_STEER != 0, steer != 0, "steer {steer} pred {pred}");
+                assert_eq!(word(48) & FLAG_PREDICTION != 0, pred != 0, "steer {steer} pred {pred}");
+                assert_eq!(word(68), if pred != 0 { 2 } else { 0 }, "reserved is the prediction count");
+                assert_eq!(Frame::decode(T_SUBMIT, &b[8..], |_| 0).unwrap(), Frame::Submit(s));
+            }
+        }
+        // a stock prediction frame is the one upstream writes: flags 2|16, reserved 2, 72-header bytes
+        let mut p = base;
+        p.flags = FLAG_KEEP | FLAG_PREDICTION;
+        p.prediction = vec![5, 6];
+        let b = Frame::Submit(p).encode();
+        assert_eq!(u32::from_le_bytes(b[8 + 48..8 + 52].try_into().unwrap()), FLAG_KEEP | FLAG_PREDICTION);
+        assert_eq!(u32::from_le_bytes(b[8 + 68..8 + 72].try_into().unwrap()), 2);
+    }
+
+    #[test]
     fn roundtrip_and_layout() {
         let s = Submit {
             req_id: 7,
             session_id: 9,
             base_session_id: 3,
             seed: 42,
+            steer: 1,
             temperature: 0.5,
             top_p: 0.95,
             top_k: 20,

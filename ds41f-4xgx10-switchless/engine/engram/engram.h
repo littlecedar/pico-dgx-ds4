@@ -125,6 +125,7 @@ struct StoreStats {
   uint64_t requests = 0, lookups = 0, hits = 0, joined = 0;  // joined: miss on a row already in flight
   uint64_t reads = 0, read_bytes = 0, evictions = 0;
   uint64_t pad_reads = 0;  // discarded reads that rounded a batch up to read_batch
+  uint64_t cache_used = 0, cache_slots = 0;  // the hot-row cache: slots holding a row, and its capacity
 };
 
 class Store {

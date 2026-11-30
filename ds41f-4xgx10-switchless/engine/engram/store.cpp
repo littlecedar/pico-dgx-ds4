@@ -140,7 +140,7 @@ struct Store::Impl {
   std::thread worker;
 
   std::atomic<uint64_t> st_requests{0}, st_lookups{0}, st_hits{0}, st_joined{0}, st_reads{0}, st_bytes{0},
-      st_evictions{0}, st_pads{0};
+      st_evictions{0}, st_pads{0}, st_cache_used{0};  // the cache's occupied slots, published by the worker
 
   Impl(const StoreConfig& c, const HashMap& m) : cfg(c), sp(Split::of(m)) {
     for (int l = 0; l < kLayers; l++) table_rows[l] = m.num_embeddings[l];
@@ -429,6 +429,7 @@ struct Store::Impl {
     }
     Miss& m = misses[s.miss];
     if (cache.insert(m.key, rec)) st_evictions.fetch_add(1, std::memory_order_relaxed);
+    st_cache_used.store(cache.idx.used(), std::memory_order_relaxed);
     for (uint32_t wi = m.waiters; wi != kNone;) {
       const Waiter w = waiters[wi];
       std::memcpy(w.dest, rec, kRowBytes);
@@ -472,6 +473,7 @@ struct Store::Impl {
       if (clear_state.load(std::memory_order_acquire) == 1 && n_inflight_reads == 0 &&
           q_head.load(std::memory_order_relaxed) == q_tail.load(std::memory_order_acquire)) {
         cache.clear();
+        st_cache_used.store(0, std::memory_order_relaxed);
         clear_state.store(2, std::memory_order_release);
         continue;
       }
@@ -520,6 +522,8 @@ StoreStats Store::stats() const {
   s.read_bytes = impl_->st_bytes.load(std::memory_order_relaxed);
   s.evictions = impl_->st_evictions.load(std::memory_order_relaxed);
   s.pad_reads = impl_->st_pads.load(std::memory_order_relaxed);
+  s.cache_used = impl_->st_cache_used.load(std::memory_order_relaxed);
+  s.cache_slots = impl_->cache.idx.slots();
   return s;
 }
 

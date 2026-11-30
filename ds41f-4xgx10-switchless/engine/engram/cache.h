@@ -100,8 +100,10 @@ class ClockIndex {
     if (cap_) std::memset(ref_, 0, cap_);
     table_.clear();
     hand_ = 0;
+    used_ = 0;
   }
   size_t slots() const { return cap_; }
+  size_t used() const { return used_; }  // slots holding a key (a row), for the store's stats line
 
   // The slot holding `key`, marked referenced, or kNoSlot.
   uint32_t find(uint64_t key) {
@@ -118,7 +120,10 @@ class ClockIndex {
     for (;;) {
       s = uint32_t(hand_);
       hand_ = hand_ + 1 == cap_ ? 0 : hand_ + 1;
-      if (keys_[s] == kNoKey) break;
+      if (keys_[s] == kNoKey) {
+        used_++;
+        break;
+      }
       if (ref_[s]) {
         ref_[s] = 0;
         continue;
@@ -134,7 +139,7 @@ class ClockIndex {
   }
 
  private:
-  size_t cap_ = 0, hand_ = 0;
+  size_t cap_ = 0, hand_ = 0, used_ = 0;
   uint64_t* keys_ = nullptr;
   uint8_t* ref_ = nullptr;
   SlotTable table_;

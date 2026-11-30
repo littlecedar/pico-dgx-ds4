@@ -44,6 +44,12 @@ struct ServeOptions {
   // --profile-from-req N: request N's first command opens nsys's capture range on every rank
   // (model::kFlagProfile; nsys --capture-range=cudaProfilerApi), until the server stops. 0: never.
   uint64_t profile_from_req = 0;
+  // GLP steering (docs/glp.md): the vector is loaded (main.cpp WEIGHTLESS_STEER_PATH), so a submit with
+  // SubmitHeader::steer may be served; and the second served name, echoed in HelloEngine (the front-end's).
+  bool steer_ok = false;
+  std::string steer_name;
+  // The `stats:` line's period in seconds (WEIGHTLESS_STATS_INTERVAL); 0: none.
+  double stats_every = 60;
 };
 
 // Serves until SIGINT / SIGTERM, then stops the other ranks (kCmdStop). Rank 0 only.

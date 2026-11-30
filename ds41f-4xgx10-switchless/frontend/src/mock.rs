@@ -28,6 +28,8 @@ pub struct MockConfig {
     /// simulated prefill speed for uncached prompt tokens
     pub prefill_tok_per_s: f64,
     pub max_context: u32,
+    /// advertise HelloEngine::caps bit 0 (a GLP vector is loaded) for the front-end's steered path
+    pub steer: bool,
 }
 
 type Sessions = Arc<Mutex<HashMap<u64, Vec<u32>>>>;
@@ -65,6 +67,7 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
         eos_id: 1,
         max_sessions: 64,
         name: "mock".into(),
+        caps: if cfg.steer { crate::protocol::CAP_STEER } else { 0 },
     };
     let _ = tx.send(Frame::HelloEngine(hello).encode());
     let cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));

@@ -576,8 +576,17 @@ void Model::Impl::ffn_p(int L, int M) {
   // the boundary: x and the next layer's attention input, unless Engram changes x first; after the last
   // layer only the head's collapse
   const int nL = L + 1 < kLayers && !(engram_layer(L + 1) && store) ? L + 1 : -1;
-  boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, L + 1 < kLayers ? p.x : nullptr, nL, 0, p.a_pre, p.a_post,
-             p.a_comb);
+  // GLP steering (docs/glp.md): the fold is in p.x after the boundary. The last layer has no next stream, so
+  // it is materialised for this (its out would be null); steering it is what keeps the chunk's last token
+  // on the same stream the decode steps start from.
+  const bool steer = steer_on(L);
+  boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, L + 1 < kLayers || steer ? p.x : nullptr, nL, 0, p.a_pre,
+             p.a_post, p.a_comb);
+  if (steer) {
+    ops::steer_rows(p.x, glp_dev + (size_t)L * kDim, glp.alpha, n, nullptr, st);
+    // the next layer's input and the head's collapse are the stream's: take them again, steered
+    boundary_p(n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, nL, 0, p.a_pre, p.a_post, p.a_comb);
+  }
 }
 
 // ---- CED -------------------------------------------------------------------------------------------
